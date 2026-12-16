@@ -3,7 +3,8 @@
 ESP32.nvim requires [snacks.nvim](https://github.com/folke/snacks.nvim) for its
 terminals and pickers. A complete LSP setup also uses
 [nvim-lspconfig](https://github.com/neovim/nvim-lspconfig) for clangd's base
-filetype configuration.
+configuration. `lsp_config()` sets the C and C++ filetypes itself, so clangd
+does not attach to other buffers without it.
 
 The installation method determines who installs dependencies, calls `setup()`,
 and creates keymaps.
@@ -62,11 +63,13 @@ currently describes the manager as experimental but stable enough for daily
 use. It requires Git and records installed revisions in
 `stdpath("config") .. "/nvim-pack-lock.json"`.
 
-To update:
+To update on Neovim 0.13 or newer:
 
 ```vim
 :packupdate
 ```
+
+On Neovim 0.12, run `:lua vim.pack.update()` instead.
 
 Review the proposed changes and use `:write` to accept them. Keep the lockfile
 under version control with the rest of the Neovim configuration.

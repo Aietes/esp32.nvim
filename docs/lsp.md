@@ -38,7 +38,9 @@ same registration flow.
 
 - resolves the configured build directory against the ESP-IDF project root
 - starts Espressif's clangd with that compilation database
-- prefers `sdkconfig` and `CMakeLists.txt` as project root markers
+- attaches to C, C++, and Objective-C buffers
+- detects the project root as described in
+  [nested projects](#nested-projects-and-working-directories)
 - avoids falling back to a parent `.git` directory for nested projects
 - uses current LSP position-encoding capabilities
 - appends any configured `clangd_args`
@@ -52,7 +54,8 @@ The plugin searches for Espressif's clangd in this order:
 
 In each tools directory it checks `esp-clangd` first, the standalone clangd
 tool in ESP-IDF v6.1 and later, then `esp-clang`, which bundles clangd in
-earlier releases. Within a tool it uses the newest installed version.
+earlier releases. Within a tool it uses the newest installed version, comparing version numbers
+numerically.
 
 If it cannot find Espressif's build when the server starts, it warns and falls
 back to `clangd` on `PATH`. `:ESPInfo` reports the exact command without
@@ -66,7 +69,7 @@ clangd needs the flags, target, definitions, and include paths from
 Run `:ESPReconfigure` when the database is missing or was produced by GCC. The
 command:
 
-1. runs `idf.py -B <build_dir> -D IDF_TOOLCHAIN=clang reconfigure`
+1. runs `idf.py -C <root> -B <build_dir> -D IDF_TOOLCHAIN=clang reconfigure`
 2. waits for a successful exit
 3. restarts clangd clients attached to that project
 4. reattaches their buffers
@@ -82,7 +85,14 @@ for the selected chip.
 
 ESP-IDF commands do not depend on Neovim's current working directory. The plugin
 uses the root of the attached clangd client, or searches upward from the current
-buffer for `sdkconfig` or `CMakeLists.txt`, then passes that root to `idf.py`.
+buffer, then passes that root to `idf.py`. The search takes:
+
+1. the nearest directory with `sdkconfig`
+2. before the first configure, when there is no `sdkconfig` yet, the nearest
+   `CMakeLists.txt` that includes ESP-IDF's `tools/cmake/project.cmake`, so
+   the `CMakeLists.txt` files of `main/` and other components are skipped
+3. otherwise the nearest `sdkconfig` or `CMakeLists.txt`, as a fallback for
+   unusual layouts
 
 This is useful for an ESP-IDF project nested inside a monorepo. Use `:ESPInfo`
 and `:checkhealth vim.lsp` to verify the resolved root if commands affect the
@@ -91,7 +101,9 @@ wrong directory.
 When go-to-definition opens framework source below `$IDF_PATH/components`, the
 plugin reuses the clangd client from the originating project. This keeps the
 framework buffer on the application's compilation database instead of treating
-the component's own `CMakeLists.txt` as a separate project root.
+the component's own `CMakeLists.txt` as a separate project root. Files outside
+any project, such as toolchain headers, join the originating client the same
+way instead of starting a second clangd.
 
 ## Other C and C++ projects
 
@@ -101,7 +113,8 @@ single global setup can use Espressif's clangd for other CMake projects.
 
 If you regularly work on both ESP-IDF and non-ESP projects, use separate
 Neovim profiles or choose the clangd configuration conditionally in your own
-config. Avoid enabling two clangd configurations for the same buffer.
+config. Avoid enabling two clangd configurations for the same buffer. The
+compilation database warnings only appear in ESP-IDF projects.
 
 ## Query-driver
 

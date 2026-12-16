@@ -82,9 +82,56 @@ local function load_module(snacks)
     },
   }
   snacks.config = snacks.config or { style = function() end }
+  if snacks.terminal then
+    snacks.terminal.get = snacks.terminal.get or function() end
+  end
   package.loaded["snacks"] = snacks
 
   return require("esp32")
+end
+
+--- Make idf.py resolvable on PATH
+local function set_idf_on_path()
+  vim.fn.executable = function(path)
+    return path == "idf.py" and 1 or 0
+  end
+end
+
+--- Create a real directory tree under a fresh temp dir and return its root
+---
+--- files maps relative paths to their contents.
+local function make_tree(files)
+  local root = vim.fs.normalize(vim.fn.tempname())
+  for path, content in pairs(files) do
+    local full = root .. "/" .. path
+    vim.fn.mkdir(vim.fs.dirname(full), "p")
+    local file = assert(io.open(full, "w"))
+    file:write(content)
+    file:close()
+  end
+  -- Resolve symlinks such as macOS's /var -> /private/var, as Neovim does
+  -- for buffer names.
+  return vim.uv.fs_realpath(root)
+end
+
+local idf_project_cmakelists = table.concat({
+  "cmake_minimum_required(VERSION 3.22)",
+  "include($ENV{IDF_PATH}/tools/cmake/project.cmake)",
+  "project(blink)",
+}, "\n")
+
+local idf_component_cmakelists = 'idf_component_register(SRCS "main.c" INCLUDE_DIRS ".")'
+
+--- Resolve the root lsp_config() hands to Neovim for a file
+local function resolve_root_dir(esp32, path)
+  vim.api.nvim_buf_get_name = function()
+    return path
+  end
+  local resolved = "not called"
+  esp32.lsp_config().root_dir(22, function(root)
+    resolved = root
+  end)
+  return resolved
 end
 
 local function set_scandir(entries_by_path)
@@ -240,12 +287,12 @@ T["list_ports() matches supported device names and sorts results"] = function()
   local ports = esp32.list_ports()
 
   expect.equality(ports, {
-    { port = "/dev/cu.usbmodem101" },
-    { port = "/dev/tty.usbserial-0001" },
-    { port = "/dev/tty.wchusbserial123" },
-    { port = "/dev/ttyACM0" },
-    { port = "/dev/ttyUSB0" },
-    { port = "/dev/ttyUSB1" },
+    { text = "/dev/cu.usbmodem101", port = "/dev/cu.usbmodem101" },
+    { text = "/dev/tty.usbserial-0001", port = "/dev/tty.usbserial-0001" },
+    { text = "/dev/tty.wchusbserial123", port = "/dev/tty.wchusbserial123" },
+    { text = "/dev/ttyACM0", port = "/dev/ttyACM0" },
+    { text = "/dev/ttyUSB0", port = "/dev/ttyUSB0" },
+    { text = "/dev/ttyUSB1", port = "/dev/ttyUSB1" },
   })
 end
 
@@ -281,6 +328,17 @@ T["find_esp_clangd() picks the newest installed Espressif clangd"] = function()
   expect.equality(clangd:match("esp%-20%.1%.1_20250829"), "esp-20.1.1_20250829")
   expect.equality(clangd:match("esp%-clang/bin/clangd$"), "esp-clang/bin/clangd")
   vim.env.HOME = previous_home
+end
+
+T["version_newer() compares tool versions numerically"] = function()
+  prepare_case()
+  local esp32 = load_module()
+
+  expect.equality(esp32.version_newer("esp-19.1.10_20250101", "esp-19.1.2_20250101"), true)
+  expect.equality(esp32.version_newer("esp-19.1.2_20250101", "esp-19.1.10_20250101"), false)
+  expect.equality(esp32.version_newer("esp-100.0.0_20300101", "esp-21.1.3_20260408"), true)
+  expect.equality(esp32.version_newer("esp-21.1.3_20260408", "esp-21.1.3_20250101"), true)
+  expect.equality(esp32.version_newer("esp-21.1.3_20260408", "esp-21.1.3_20260408"), false)
 end
 
 T["find_esp_clangd() finds the standalone esp-clangd tool from ESP-IDF v6.1"] = function()
@@ -534,6 +592,7 @@ T["lsp_config() uses build_dir, root markers, and appends clangd_args"] = functi
   expect_truthy(vim.tbl_contains(cmd, "--query-driver=**"))
   expect_truthy(vim.tbl_contains(cmd, "--enable-config"))
   expect.equality(config.root_markers, { "sdkconfig", "CMakeLists.txt" })
+  expect.equality(config.filetypes, { "c", "cpp", "objc", "objcpp", "cuda" })
   expect_truthy(config.capabilities ~= nil)
   expect.equality(config.capabilities.general.positionEncodings, { "utf-16" })
 end
@@ -616,28 +675,105 @@ T["lsp_config() skips ESP-IDF components without a unique originating client"] =
   end
 end
 
-T["lsp_config() leaves ESP-IDF example root detection unchanged"] = function()
+T["lsp_config() resolves ESP-IDF examples to the example project"] = function()
   prepare_case()
-  vim.env.IDF_PATH = "/opt/esp-idf"
-  vim.api.nvim_buf_get_name = function()
-    return "/opt/esp-idf/examples/get-started/blink/main/blink_example_main.c"
-  end
+  local tree = make_tree({
+    ["esp-idf/components/freertos/CMakeLists.txt"] = idf_component_cmakelists,
+    ["esp-idf/examples/get-started/blink/CMakeLists.txt"] = idf_project_cmakelists,
+    ["esp-idf/examples/get-started/blink/main/CMakeLists.txt"] = idf_component_cmakelists,
+    ["esp-idf/examples/get-started/blink/main/blink_example_main.c"] = "",
+  })
+  vim.env.IDF_PATH = tree .. "/esp-idf"
   vim.lsp.get_clients = function()
     return {}
   end
-  vim.fs.root = function(source, markers)
-    expect.equality(source, "/opt/esp-idf/examples/get-started/blink/main/blink_example_main.c")
-    expect.equality(markers, { "sdkconfig", "CMakeLists.txt" })
-    return "/opt/esp-idf/examples/get-started/blink"
+
+  local esp32 = load_module()
+  local blink = tree .. "/esp-idf/examples/get-started/blink"
+
+  expect.equality(resolve_root_dir(esp32, blink .. "/main/blink_example_main.c"), blink)
+end
+
+T["project root skips component CMakeLists.txt before sdkconfig exists"] = function()
+  prepare_case()
+  local tree = make_tree({
+    ["proj/CMakeLists.txt"] = idf_project_cmakelists,
+    ["proj/main/CMakeLists.txt"] = idf_component_cmakelists,
+    ["proj/main/main.c"] = "",
+    ["proj/components/foo/CMakeLists.txt"] = idf_component_cmakelists,
+    ["proj/components/foo/foo.c"] = "",
+    -- Third-party components may call project() for non-ESP-IDF builds.
+    ["proj/managed_components/lvgl/CMakeLists.txt"] = "if(NOT ESP_PLATFORM)\n  project(lvgl)\nendif()",
+    ["proj/managed_components/lvgl/src/lv_obj.c"] = "",
+  })
+  local esp32 = load_module()
+  local proj = tree .. "/proj"
+
+  expect.equality(resolve_root_dir(esp32, proj .. "/main/main.c"), proj)
+  expect.equality(resolve_root_dir(esp32, proj .. "/components/foo/foo.c"), proj)
+  expect.equality(resolve_root_dir(esp32, proj .. "/managed_components/lvgl/src/lv_obj.c"), proj)
+end
+
+T["project root prefers sdkconfig and keeps the old fallback"] = function()
+  prepare_case()
+  local tree = make_tree({
+    ["proj/sdkconfig"] = "",
+    ["proj/CMakeLists.txt"] = "project(unrecognised)",
+    ["proj/main/CMakeLists.txt"] = idf_component_cmakelists,
+    ["proj/main/main.c"] = "",
+    -- No sdkconfig and no recognisable project file: nearest marker wins.
+    ["odd/CMakeLists.txt"] = "project(odd)",
+    ["odd/src/odd.c"] = "",
+  })
+  local esp32 = load_module()
+
+  expect.equality(resolve_root_dir(esp32, tree .. "/proj/main/main.c"), tree .. "/proj")
+  expect.equality(resolve_root_dir(esp32, tree .. "/odd/src/odd.c"), tree .. "/odd")
+  expect.equality(esp32.is_project_root(tree .. "/proj"), true)
+  expect.equality(esp32.is_project_root(tree .. "/odd"), false)
+end
+
+T["lsp_config() joins the originating client for files outside any project"] = function()
+  prepare_case()
+  local tree = make_tree({ ["toolchain/include/stdio.h"] = "" })
+  vim.fn.bufnr = function()
+    return 11
+  end
+  vim.lsp.get_clients = function()
+    return { { root_dir = "/project/blink" } }
   end
 
   local esp32 = load_module()
-  local resolved
-  esp32.lsp_config().root_dir(22, function(root)
-    resolved = root
-  end)
+  expect.equality(resolve_root_dir(esp32, tree .. "/toolchain/include/stdio.h"), "/project/blink")
 
-  expect.equality(resolved, "/opt/esp-idf/examples/get-started/blink")
+  -- Without an originating client a stray file keeps single-file mode.
+  vim.lsp.get_clients = function()
+    return {}
+  end
+  expect.equality(resolve_root_dir(esp32, tree .. "/toolchain/include/stdio.h"), nil)
+end
+
+T["project_root() resolves unattached ESP-IDF components through the originating client"] = function()
+  prepare_case()
+  vim.env.IDF_PATH = "/opt/esp-idf"
+  vim.api.nvim_buf_get_name = function()
+    return "/opt/esp-idf/components/esp_wifi/src/wifi_init.c"
+  end
+  vim.fn.bufnr = function()
+    return 11
+  end
+  vim.lsp.get_clients = function(filter)
+    if filter.bufnr == 11 then
+      return { { root_dir = "/project/blink" } }
+    end
+    return {}
+  end
+  vim.fs.root = function()
+    error("component buffers must not resolve their own CMakeLists.txt")
+  end
+
+  local esp32 = load_module()
+  expect.equality(esp32.project_root(22), "/project/blink")
 end
 
 T["lsp_config() matches Windows ESP-IDF component paths case-insensitively"] = function()
@@ -768,6 +904,8 @@ T["classify_compiler() recognises the GCC variants ESP-IDF produces"] = function
     "sccache gcc -c main.c",
     -- Windows toolchain paths containing spaces arrive quoted.
     '"C:/Program Files/esp/xtensa-esp32-elf-gcc.exe" -c main.c',
+    "GCC.EXE -c main.c",
+    "/usr/bin/gcc-14.2.0 -c main.c",
   }
 
   for _, command in ipairs(gcc) do
@@ -786,6 +924,7 @@ T["classify_compiler() recognises the clang variants"] = function()
     "clang.exe -c main.c",
     "ccache /opt/esp/esp-clang/bin/clang -c main.c",
     '"C:/Program Files/esp/clang.exe" -c main.c',
+    "/usr/bin/clang-19 -c main.c",
   }
 
   for _, command in ipairs(clang) do
@@ -902,6 +1041,9 @@ T["LspAttach checks the project clangd attached to, once per root"] = function()
   local esp32 = load_module()
   reset_plugin_state(esp32)
   set_compile_commands("/opt/espressif/bin/xtensa-esp32-elf-gcc")
+  esp32.is_project_root = function()
+    return true
+  end
 
   local previous_get_client = vim.lsp.get_client_by_id
   vim.lsp.get_client_by_id = function(id)
@@ -921,6 +1063,25 @@ T["LspAttach checks the project clangd attached to, once per root"] = function()
   expect.equality(#notifications, 1)
   expect_truthy(notifications[1].message:match("generated for the GCC toolchain"))
   expect_truthy(notifications[1].message:match("^%[ESP32%].*/project/blink/build%.clang"))
+end
+
+T["LspAttach stays quiet for clangd clients outside ESP-IDF projects"] = function()
+  prepare_case()
+  local esp32 = load_module()
+  reset_plugin_state(esp32)
+  esp32.is_project_root = function()
+    return false
+  end
+
+  local previous_get_client = vim.lsp.get_client_by_id
+  vim.lsp.get_client_by_id = function()
+    return { name = "clangd", root_dir = "/project/plain-c" }
+  end
+
+  esp32.check_attached_client(1)
+  vim.lsp.get_client_by_id = previous_get_client
+
+  expect.equality(notifications, {})
 end
 
 T["restart_clangd() replaces the matching client and reattaches its buffers"] = function()
@@ -945,6 +1106,7 @@ T["restart_clangd() replaces the matching client and reattaches its buffers"] = 
     requested_filter = filter
     return {
       {
+        id = 7,
         root_dir = "/project/blink",
         attached_buffers = { [12] = "c", [11] = "c" },
         config = config,
@@ -966,8 +1128,10 @@ T["restart_clangd() replaces the matching client and reattaches its buffers"] = 
   vim.schedule = function(callback)
     callback()
   end
+  local reuse_client
   vim.lsp.start = function(client_config, opts)
     table.insert(starts, { config = client_config, bufnr = opts.bufnr })
+    reuse_client = opts.reuse_client
     return 42
   end
 
@@ -986,6 +1150,27 @@ T["restart_clangd() replaces the matching client and reattaches its buffers"] = 
     { config = config, bufnr = 11 },
     { config = config, bufnr = 12 },
   })
+
+  -- The stopping client must never take its buffers back.
+  expect.equality(reuse_client({ id = 7, name = "clangd", root_dir = "/project/blink" }, config), false)
+  expect.equality(reuse_client({ id = 42, name = "clangd", root_dir = "/project/blink" }, config), true)
+  expect.equality(reuse_client({ id = 43, name = "clangd", root_dir = "/project/other" }, config), false)
+end
+
+T["complete_reconfigure() without a root restarts only the working directory's clients"] = function()
+  prepare_case()
+  local esp32 = load_module()
+  reset_plugin_state(esp32)
+
+  local restarted_root
+  esp32.restart_clangd = function(root)
+    restarted_root = root
+    return false
+  end
+
+  esp32.complete_reconfigure(nil, 0, nil)
+
+  expect.equality(restarted_root, vim.fs.normalize(vim.fn.getcwd()))
 end
 
 T["complete_reconfigure() closes a successful terminal and restarts clangd"] = function()
@@ -1119,6 +1304,7 @@ T["terminals register the esp32_terminal style and defer window settings to it"]
     },
   })
   reset_plugin_state(esp32)
+  set_idf_on_path()
   esp32.project_root = function()
     return "/project/blink"
   end
@@ -1371,12 +1557,14 @@ T["info() reports idf.py available when an EIM Python command can be resolved"] 
 
   local esp32 = load_module()
   reset_plugin_state(esp32)
+  esp32.project_root = function() end
   esp32.info()
 
   expect.equality(#notifications, 1)
   expect.equality(notifications[1].message, table.concat({
     "✗ ESP-specific clangd missing",
     "✗ compile_commands.json missing in build.clang/compile_commands.json",
+    "Project root: ✗ not found, using " .. vim.fn.getcwd(),
     "clangd: clangd --compile-commands-dir=build.clang --background-index --clang-tidy --header-insertion=iwyu --completion-style=detailed --function-arg-placeholders=true --fallback-style=llvm",
     "✓ idf.py",
     "✗ llvm-ar",
@@ -1422,6 +1610,7 @@ T["info() reports project and environment status"] = function()
 
   local esp32 = load_module()
   reset_plugin_state(esp32)
+  esp32.project_root = function() end
   esp32.info()
 
   expect.equality(#notifications, 1)
@@ -1429,6 +1618,7 @@ T["info() reports project and environment status"] = function()
   expect.equality(notifications[1].message, table.concat({
     "✓ Found esp-clangd",
     "✓ compile_commands.json exists",
+    "Project root: ✗ not found, using " .. vim.fn.getcwd(),
     "clangd: /opt/espressif/clangd --compile-commands-dir=build.clang --background-index --clang-tidy --header-insertion=iwyu --completion-style=detailed --function-arg-placeholders=true --fallback-style=llvm",
     "✓ idf.py",
     "✓ llvm-ar",
@@ -1440,6 +1630,7 @@ T["info() suggests EIM and manual activation when ESP-IDF is not active"] = func
   prepare_case()
   local esp32 = load_module()
   reset_plugin_state(esp32)
+  esp32.project_root = function() end
   esp32.info()
 
   expect.equality(#notifications, 1)
@@ -1447,6 +1638,7 @@ T["info() suggests EIM and manual activation when ESP-IDF is not active"] = func
   expect.equality(notifications[1].message, table.concat({
     "✗ ESP-specific clangd missing",
     "✗ compile_commands.json missing in build.clang/compile_commands.json",
+    "Project root: ✗ not found, using " .. vim.fn.getcwd(),
     "clangd: clangd --compile-commands-dir=build.clang --background-index --clang-tidy --header-insertion=iwyu --completion-style=detailed --function-arg-placeholders=true --fallback-style=llvm",
     "✗ idf.py",
     "✗ llvm-ar",
@@ -1469,6 +1661,7 @@ T["info() suggests the PowerShell profile on Windows when ESP-IDF is not active"
 
   local esp32 = load_module()
   reset_plugin_state(esp32)
+  esp32.project_root = function() end
   esp32.info()
   vim.fn.has = previous_has
 
@@ -1476,6 +1669,7 @@ T["info() suggests the PowerShell profile on Windows when ESP-IDF is not active"
   expect.equality(notifications[1].message, table.concat({
     "✗ ESP-specific clangd missing",
     "✗ compile_commands.json missing in build.clang/compile_commands.json",
+    "Project root: ✗ not found, using " .. vim.fn.getcwd(),
     "clangd: clangd --compile-commands-dir=build.clang --background-index --clang-tidy --header-insertion=iwyu --completion-style=detailed --function-arg-placeholders=true --fallback-style=llvm",
     "✗ idf.py",
     "✗ llvm-ar",
@@ -1526,9 +1720,47 @@ T["command() reuses the last selected port and toggles monitor sessions"] = func
   esp32.command("flash")
 
   expect.equality(calls[1].method, "toggle")
-  expect.equality(calls[1].cmd, "idf.py -B 'build.clang' -p '/dev/ttyUSB9' monitor")
+  expect.equality(calls[1].cmd, { "idf.py", "-B", "build.clang", "-p", "/dev/ttyUSB9", "monitor" })
+  expect.equality(calls[1].opts.win.title, "ESP-IDF monitor · Ctrl + ] to exit")
   expect.equality(calls[2].method, "open")
-  expect.equality(calls[2].cmd, "idf.py -B 'build.clang' -p '/dev/ttyUSB9' flash")
+  expect.equality(calls[2].cmd, { "idf.py", "-B", "build.clang", "-p", "/dev/ttyUSB9", "flash" })
+  expect.equality(calls[2].opts.win.title, "ESP-IDF flash")
+end
+
+T["command() replaces a monitor terminal whose job has exited"] = function()
+  prepare_case()
+  local dead = vim.api.nvim_create_buf(false, true)
+  local alive = vim.api.nvim_create_buf(false, true)
+  local job = vim.fn.jobstart({ "sleep", "10" })
+  vim.b[alive].terminal_job_id = job
+
+  local existing
+  local toggled = 0
+  local esp32 = load_module({
+    terminal = {
+      open = function() end,
+      toggle = function()
+        toggled = toggled + 1
+      end,
+      get = function(_, opts)
+        expect.equality(opts.create, false)
+        return existing
+      end,
+    },
+    picker = { pick = function() end, util = { align = function(value) return value end } },
+  })
+  reset_plugin_state(esp32)
+
+  existing = { buf = dead }
+  esp32.command("monitor")
+  existing = { buf = alive }
+  esp32.command("monitor")
+  vim.fn.jobstop(job)
+
+  expect.equality(vim.api.nvim_buf_is_valid(dead), false)
+  expect.equality(vim.api.nvim_buf_is_valid(alive), true)
+  expect.equality(toggled, 2)
+  vim.api.nvim_buf_delete(alive, { force = true })
 end
 
 T["pick() stores the selected port and runs the command with it"] = function()
@@ -1562,7 +1794,11 @@ T["pick() stores the selected port and runs the command with it"] = function()
 
   expect.equality(esp32.state.last_port, "/dev/ttyACM0")
   expect.equality(calls[1].method, "toggle")
-  expect.equality(calls[1].cmd, "idf.py -B 'build.clang' -p '/dev/ttyACM0' monitor")
+  expect.equality(calls[1].cmd, { "idf.py", "-B", "build.clang", "-p", "/dev/ttyACM0", "monitor" })
+
+  -- Confirming with nothing selected does nothing.
+  picker_spec.confirm({ close = function() end }, nil)
+  expect.equality(#calls, 1)
 end
 
 T["parse_targets() keeps target names and drops idf.py diagnostics"] = function()
@@ -1618,6 +1854,7 @@ T["set_target() runs set-target for the picked target"] = function()
   })
 
   reset_plugin_state(esp32)
+  set_idf_on_path()
   esp32.change_target = function(target)
     selected_target = target
   end
@@ -1659,6 +1896,7 @@ T["change_target() preserves the clang toolchain and registers its completion ha
     },
   })
   reset_plugin_state(esp32)
+  set_idf_on_path()
   esp32.state.last_port = "/dev/ttyUSB9"
   esp32.project_root = function()
     return "/project/blink"
@@ -1745,6 +1983,7 @@ T["set_target() warns and skips the picker when no targets are found"] = functio
   })
 
   reset_plugin_state(esp32)
+  set_idf_on_path()
   -- idf.py keeps warnings and errors on stderr, so stdout holds no targets.
   set_system_result({
     code = 1,
@@ -1761,6 +2000,55 @@ T["set_target() warns and skips the picker when no targets are found"] = functio
   expect_truthy(notifications[1].message:match("No targets found"))
 end
 
+T["set_target() and change_target() report a missing idf.py instead of spawning it"] = function()
+  prepare_case()
+  local opened = false
+  local picked = false
+  local esp32 = load_module({
+    terminal = {
+      open = function()
+        opened = true
+      end,
+      toggle = function() end,
+    },
+    picker = {
+      pick = function()
+        picked = true
+      end,
+      util = { align = function(value) return value end },
+    },
+  })
+  reset_plugin_state(esp32)
+
+  esp32.set_target()
+  local started = esp32.change_target("esp32s3")
+
+  expect.equality(started, false)
+  expect.equality(opened, false)
+  expect.equality(picked, false)
+  expect.equality(#system_calls, 0)
+  expect.equality(#notifications, 2)
+  expect_truthy(notifications[1].message:match("idf.py not found"))
+end
+
+T["get_targets() reports no targets when idf.py cannot be spawned"] = function()
+  prepare_case()
+  local esp32 = load_module()
+  reset_plugin_state(esp32)
+  vim.system = function()
+    error("ENOENT: no such file or directory (cmd): 'idf.py'")
+  end
+
+  local result = "not called"
+  run_scheduled(function()
+    esp32.get_targets(function(found)
+      result = found
+    end)
+  end)
+
+  expect.equality(result, nil)
+end
+
 T["lazy.lua packaged spec exposes expected defaults"] = function()
   prepare_case()
   local spec = dofile("lazy.lua")
@@ -1771,6 +2059,7 @@ T["lazy.lua packaged spec exposes expected defaults"] = function()
   expect.equality(spec.keys[1].group, "ESP32")
   expect.equality(spec.specs[1][1], "folke/which-key.nvim")
   expect.equality(spec.specs[1].optional, true)
+  expect.equality(spec.cmd, { "ESPBuild", "ESPReconfigure", "ESPInfo", "ESPSetTarget" })
 end
 
 return T

@@ -16,6 +16,9 @@ return {
       },
     },
   },
+  -- Load on the user commands too, so :ESPInfo and friends exist before
+  -- any keymap has been used.
+  cmd = { "ESPBuild", "ESPReconfigure", "ESPInfo", "ESPSetTarget" },
   opts = {
     build_dir = "build.clang",
   },
