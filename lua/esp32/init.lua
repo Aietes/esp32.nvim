@@ -145,7 +145,10 @@ function M.setup(opts)
   M.options = vim.tbl_deep_extend("force", M.options or {}, opts or {})
 end
 
---- List available cu.* serial ports
+--- List available serial ports
+---
+--- Items carry `text` as well as `port`, because the picker's matcher filters
+--- on `text`.
 function M.list_ports()
   local scandir = vim.uv.fs_scandir("/dev")
   local ports = {}
@@ -166,7 +169,8 @@ function M.list_ports()
 
       for _, pattern in ipairs(patterns) do
         if name:match(pattern) then
-          table.insert(ports, { port = "/dev/" .. name })
+          local port = "/dev/" .. name
+          table.insert(ports, { text = port, port = port })
           break
         end
       end
@@ -178,6 +182,41 @@ function M.list_ports()
   end)
 
   return ports
+end
+
+--- Whether tool version directory a sorts after b
+---
+--- Compares digit runs as numbers, so esp-19.1.10_… sorts after esp-19.1.2_….
+function M.version_newer(a, b)
+  local function parts(name)
+    local list = {}
+    for digits, text in name:gmatch("(%d*)(%D*)") do
+      if digits ~= "" then
+        table.insert(list, tonumber(digits))
+      end
+      if text ~= "" then
+        table.insert(list, text)
+      end
+    end
+    return list
+  end
+
+  local pa, pb = parts(a), parts(b)
+  for i = 1, math.max(#pa, #pb) do
+    local x, y = pa[i], pb[i]
+    if x == nil or y == nil then
+      return y == nil
+    end
+    if x ~= y then
+      if type(x) == type(y) then
+        return x > y
+      end
+      -- A number sorts after text, so "1.2" > "1.rc".
+      return type(x) == "number"
+    end
+  end
+
+  return false
 end
 
 --- Find the ESP-IDF specific clangd
@@ -212,7 +251,7 @@ function M.find_esp_clangd()
           end
           if name:match("^esp%-.+") then
             local candidate = join_path(base, name, tool, "bin", "clangd")
-            if vim.fn.executable(candidate) == 1 and (not latest_key or name > latest_key) then
+            if vim.fn.executable(candidate) == 1 and (not latest_key or M.version_newer(name, latest_key)) then
               latest = candidate
               latest_key = name
             end
@@ -257,6 +296,22 @@ function M.resolve_idf_argv()
   return { "idf.py" }
 end
 
+--- Whether the resolved idf.py command can be started
+---
+--- Commands spawned without a shell fail with a raw error when the executable
+--- is missing, so check before spawning.
+function M.idf_available()
+  return executable_path(M.resolve_idf_argv()[1])
+end
+
+local function notify_idf_missing()
+  vim.notify(
+    "[ESP32] idf.py not found. Activate ESP-IDF before starting Neovim or set idf_cmd."
+      .. "\nRun :ESPInfo for details.",
+    vim.log.levels.ERROR
+  )
+end
+
 --- Escape argv as a command line for terminal-backed commands
 function M.resolve_idf_cmd()
   local argv = M.resolve_idf_argv()
@@ -274,6 +329,58 @@ end
 
 --- Root markers of an ESP-IDF project, most specific first
 local root_markers = { "sdkconfig", "CMakeLists.txt" }
+
+--- Whether a directory's CMakeLists.txt is an ESP-IDF project file
+---
+--- Every component has a CMakeLists.txt too, so the file alone does not mark a
+--- project. Project files include ESP-IDF's tools/cmake scripts; component
+--- files register through idf_component_register. Plain project() does not
+--- tell them apart, because third-party components such as LVGL call it for
+--- their non-ESP-IDF builds.
+local function is_idf_project_cmakelists(dir)
+  local file = io.open(join_path(dir, "CMakeLists.txt"), "r")
+  if not file then
+    return false
+  end
+
+  local content = file:read("*a") or ""
+  file:close()
+
+  content = content:gsub("#[^\n]*", "")
+  return content:find("tools/cmake[%w_]*/") ~= nil
+end
+
+--- Search upwards for the ESP-IDF project a path belongs to
+local function find_project_root(source)
+  -- sdkconfig only exists at a project root, so it wins wherever it is.
+  local root = vim.fs.root(source, "sdkconfig")
+  if root then
+    return root
+  end
+
+  -- A fresh clone has no sdkconfig yet (it is usually gitignored): take the
+  -- nearest CMakeLists.txt that is a project file rather than a component's.
+  local start = vim.fn.isdirectory(source) == 1 and source or vim.fs.dirname(source)
+  if start and start ~= "" then
+    start = vim.fs.normalize(start)
+    if is_idf_project_cmakelists(start) then
+      return start
+    end
+    for dir in vim.fs.parents(start) do
+      if is_idf_project_cmakelists(dir) then
+        return dir
+      end
+    end
+  end
+
+  -- Unusual layouts keep the previous behaviour: the nearest marker.
+  return vim.fs.root(source, root_markers)
+end
+
+--- Whether a directory is the root of an ESP-IDF project
+function M.is_project_root(dir)
+  return vim.uv.fs_stat(join_path(dir, "sdkconfig")) ~= nil or is_idf_project_cmakelists(dir)
+end
 
 --- Whether a buffer belongs to the framework components of the active ESP-IDF
 ---
@@ -315,6 +422,20 @@ local function previous_clangd_root()
   end
 end
 
+--- Resolve the project of a buffer from its path alone
+---
+--- ESP-IDF framework components belong to the application which opened them,
+--- so they resolve to that application's clangd root (or nil without one)
+--- instead of to their own CMakeLists.txt.
+local function buffer_project_root(bufnr)
+  if is_idf_component_buffer(bufnr) then
+    return previous_clangd_root()
+  end
+
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  return find_project_root(name ~= "" and name or vim.fn.getcwd())
+end
+
 --- Resolve the ESP-IDF project a buffer belongs to
 ---
 --- Prefers the root an attached clangd resolved, so commands act on the same
@@ -330,8 +451,7 @@ function M.project_root(bufnr)
     end
   end
 
-  local name = vim.api.nvim_buf_get_name(bufnr)
-  return vim.fs.root(name ~= "" and name or vim.fn.getcwd(), root_markers)
+  return buffer_project_root(bufnr)
 end
 
 --- Resolve build_dir against a project root
@@ -437,8 +557,9 @@ end
 
 --- Reduce a compiler path to a comparable basename
 local function compiler_name(path)
-  local name = path:match("([^/\\]+)$") or path
-  return name:gsub("%.exe$", ""):lower()
+  local name = (path:match("([^/\\]+)$") or path):lower()
+  -- Drop .exe and version suffixes such as gcc-14.2.0 or clang-19.
+  return (name:gsub("%.exe$", ""):gsub("%-[%d%.]+$", ""))
 end
 
 --- Classify the compiler of a compile database entry
@@ -496,7 +617,7 @@ function M.compile_commands_toolchain(root)
   -- The database grows with the project, so read only far enough to reach the
   -- first entry rather than loading the whole file, then let the JSON decoder
   -- deal with escaping instead of matching quotes by hand.
-  local head = table.concat(vim.fn.readfile(path, "", 40), "\n")
+  local head = table.concat(vim.fn.readfile(path, "", 200), "\n")
   local entry = head:match("%b{}")
   if not entry then
     return nil
@@ -550,17 +671,25 @@ function M.restart_clangd(root)
 
       if client.config and #buffers > 0 then
         local config = client.config
+        local stopped_id = client.id
         client:stop()
         restarted = true
 
-        -- stop() marks the old client as stopping synchronously, so start()
-        -- cannot reuse it. The first valid buffer creates the replacement;
-        -- subsequent buffers reuse that client without replaying unrelated
-        -- FileType autocmds or relying on an arbitrary delay.
+        -- The first valid buffer creates the replacement; subsequent buffers
+        -- reuse that client without replaying unrelated FileType autocmds or
+        -- relying on an arbitrary delay. reuse_client excludes the old client,
+        -- which some Neovim versions still list until it exits.
         vim.schedule(function()
           for _, bufnr in ipairs(buffers) do
             if vim.api.nvim_buf_is_valid(bufnr) then
-              local client_id = vim.lsp.start(config, { bufnr = bufnr })
+              local client_id = vim.lsp.start(config, {
+                bufnr = bufnr,
+                reuse_client = function(candidate, candidate_config)
+                  return candidate.id ~= stopped_id
+                    and candidate.name == candidate_config.name
+                    and candidate.root_dir == candidate_config.root_dir
+                end,
+              })
               if not client_id then
                 vim.notify("[ESP32] Failed to restart clangd.", vim.log.levels.ERROR)
                 return
@@ -595,6 +724,13 @@ function M.check_attached_client(client_id)
   end
 
   checked_roots[root] = true
+
+  -- Users may switch clangd configs per project; build.clang only matters
+  -- in ESP-IDF projects.
+  if not M.is_project_root(root) then
+    return
+  end
+
   M.ensure_compile_commands(root)
 end
 
@@ -605,19 +741,43 @@ vim.api.nvim_create_autocmd("LspAttach", {
   end,
 })
 
+--- Whether the job of a terminal buffer is still running
+local function terminal_job_running(bufnr)
+  local job = vim.b[bufnr].terminal_job_id
+  if not job then
+    return false
+  end
+  return vim.fn.jobwait({ job }, 0)[1] == -1
+end
+
 --- Open a Snacks terminal for idf.py command
+---
+--- cmd holds the idf.py arguments, e.g. "flash" or "erase-flash monitor". The
+--- command runs as argv, so no shell parses the paths, whatever 'shell' is.
 function M.command(cmd, port)
   local Snacks = get_snacks()
-  local full_cmd = M.make_idf_command(cmd, port)
+  local argv = M.make_idf_argv(vim.split(cmd, "%s+", { trimempty = true }), port)
+  local is_monitor = cmd == "monitor"
 
   local terminal_opts = {
-    win = { style = "esp32_terminal", title = "Ctrl + ] to stop" },
+    win = {
+      style = "esp32_terminal",
+      -- Ctrl+] is idf.py monitor's exit key; other commands stop with Ctrl+C.
+      title = is_monitor and "ESP-IDF monitor · Ctrl + ] to exit" or ("ESP-IDF " .. cmd),
+    },
   }
 
-  if cmd == "monitor" then
-    Snacks.terminal.toggle(full_cmd, terminal_opts)
+  if is_monitor then
+    -- Snacks keeps the buffer of a failed monitor (board unplugged, port
+    -- busy), and toggling would only show that dead terminal again.
+    local existing = Snacks.terminal.get(argv, vim.tbl_extend("force", terminal_opts, { create = false }))
+    if existing and existing.buf and vim.api.nvim_buf_is_valid(existing.buf)
+      and not terminal_job_running(existing.buf) then
+      vim.api.nvim_buf_delete(existing.buf, { force = true })
+    end
+    Snacks.terminal.toggle(argv, terminal_opts)
   else
-    Snacks.terminal.open(full_cmd, terminal_opts)
+    Snacks.terminal.open(argv, terminal_opts)
   end
 end
 
@@ -660,7 +820,7 @@ function M.get_targets(on_targets)
   local cmd = M.resolve_idf_argv()
   table.insert(cmd, "--list-targets")
 
-  vim.system(cmd, { text = true }, function(result)
+  local ok = pcall(vim.system, cmd, { text = true }, function(result)
     -- idf.py reports environment problems on stderr; only stdout can hold
     -- targets.
     local parsed = M.parse_targets(result.stdout)
@@ -668,6 +828,13 @@ function M.get_targets(on_targets)
       on_targets(parsed)
     end)
   end)
+
+  -- vim.system raises when the executable cannot be spawned.
+  if not ok then
+    vim.schedule(function()
+      on_targets(nil)
+    end)
+  end
 end
 
 local function open_target_picker()
@@ -711,6 +878,11 @@ function M.set_target()
     return
   end
 
+  if not M.idf_available() then
+    notify_idf_missing()
+    return
+  end
+
   M.get_targets(function(found)
     if not found then
       vim.notify("[ESP32] No targets found.", vim.log.levels.WARN)
@@ -750,6 +922,9 @@ function M.pick(cmd)
     end,
     confirm = function(picker, item)
       picker:close()
+      if not item then
+        return
+      end
       M.state.last_port = item.port
       M.command(cmd, item.port)
     end,
@@ -771,7 +946,9 @@ local function complete_project_change(root, status, terminal, failure_label, su
   end
   vim.cmd.checktime()
 
-  if M.restart_clangd(root) then
+  -- Without a resolved root idf.py ran in the working directory; restart
+  -- only that project's clients rather than every clangd.
+  if M.restart_clangd(root or vim.fs.normalize(vim.fn.getcwd())) then
     vim.notify("[ESP32] " .. success_message .. ", restarting clangd.", vim.log.levels.INFO)
   end
 
@@ -795,6 +972,11 @@ end
 function M.change_target(target)
   if type(target) ~= "string" or not target:match("^esp%w+$") then
     vim.notify("[ESP32] Invalid target.", vim.log.levels.ERROR)
+    return false
+  end
+
+  if not M.idf_available() then
+    notify_idf_missing()
     return false
   end
 
@@ -840,7 +1022,7 @@ function M.reconfigure()
   -- The build dir is about to change, so let it be reported on again.
   checked_roots = {}
 
-  local terminal = Snacks.terminal.open(M.make_idf_command("-D IDF_TOOLCHAIN=clang reconfigure"), {
+  local terminal = Snacks.terminal.open(M.make_idf_argv({ "-D", "IDF_TOOLCHAIN=clang", "reconfigure" }), {
     auto_close = false,
     win = { style = "esp32_terminal", title = "ESP-IDF Reconfigure" },
   })
@@ -899,7 +1081,14 @@ function M.lsp_config()
     -- against the project root, which is only known once a client is created
     -- for it. Same shape as nvim-lspconfig's own jsonls and ruby_lsp configs.
     cmd = function(dispatchers, config)
-      local root = config and config.root_dir
+      -- Neovim versions that call cmd without the config argument still
+      -- start from the buffer being attached, which is the current one.
+      local root
+      if config then
+        root = config.root_dir
+      else
+        root = M.project_root()
+      end
 
       return vim.lsp.rpc.start(M.clangd_cmd(root), dispatchers, {
         cwd = (config and config.cmd_cwd) or root,
@@ -912,20 +1101,28 @@ function M.lsp_config()
     -- CMakeLists.txt as another project. Without an originating client, skip
     -- activation rather than start clangd with a bogus component build dir.
     root_dir = function(bufnr, on_dir)
-      if is_idf_component_buffer(bufnr) then
-        local root = previous_clangd_root()
-        if root then
-          on_dir(root)
-        end
+      local root = buffer_project_root(bufnr)
+      if root then
+        on_dir(root)
         return
       end
 
-      on_dir(M.project_root(bufnr))
+      -- A component without a unique originating client would get a bogus
+      -- component build dir: skip activation.
+      if is_idf_component_buffer(bufnr) then
+        return
+      end
+
+      -- Outside any project, e.g. a toolchain header reached through
+      -- go-to-definition: join the client that led here rather than start a
+      -- second, rootless clangd. Stray files with no such client keep the
+      -- single-file behaviour.
+      on_dir(previous_clangd_root())
     end,
-    -- Prefer the ESP-IDF project root and avoid falling back to a parent git
-    -- repository, which breaks nested projects/monorepos. Kept inspectable and
-    -- used by project_root() for ordinary buffers.
+    -- Informational only: root_dir takes precedence over root_markers, and
+    -- project detection also checks that a CMakeLists.txt is a project file.
     root_markers = root_markers,
+    filetypes = { "c", "cpp", "objc", "objcpp", "cuda" },
     capabilities = make_clangd_capabilities(),
     init_options = {
       usePlaceholders = true,
@@ -964,6 +1161,7 @@ function M.info()
     table.insert(messages, "✗ compile_commands.json missing in " .. path)
   end
 
+  table.insert(messages, "Project root: " .. (root or "✗ not found, using " .. vim.fn.getcwd()))
   table.insert(messages, "clangd: " .. table.concat(M.clangd_cmd(root, { silent = true }), " "))
 
   -- Check ESP-IDF environment
@@ -971,8 +1169,7 @@ function M.info()
     return vim.fn.executable(bin) == 1 and "✓" or "✗"
   end
 
-  local has_idf_cmd = M.resolve_idf_cmd() ~= "idf.py" or check_bin("idf.py") == "✓"
-  table.insert(messages, (has_idf_cmd and "✓" or "✗") .. " idf.py")
+  table.insert(messages, (M.idf_available() and "✓" or "✗") .. " idf.py")
   table.insert(messages, check_bin("llvm-ar") .. " llvm-ar")
   table.insert(messages, "IDF_PATH: " .. (vim.env.IDF_PATH or "✗ not set"))
 

@@ -104,7 +104,7 @@ paths and their ordering can change with the target and ESP-IDF version.
 Run the equivalent command in the same activated terminal:
 
 ```bash
-idf.py -B build.clang -D IDF_TOOLCHAIN=clang reconfigure
+idf.py -C <project root> -B build.clang -D IDF_TOOLCHAIN=clang reconfigure
 ```
 
 If this also fails, the problem is in the ESP-IDF environment or the project's

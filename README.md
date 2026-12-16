@@ -231,9 +231,11 @@ Override a key through your own lazy.nvim spec:
 }
 ```
 
-Commands open in a floating terminal. Press `Ctrl + ]` to stop the process and
-close it. Pressing `q` hides a monitor terminal without stopping it, so the same
-command can reattach later.
+Commands open in a floating terminal. Press `Ctrl + ]` to exit `idf.py monitor`
+and `Ctrl + C` to stop any other command. A command that fails keeps its
+terminal open with the output. Pressing `q` hides a monitor terminal without
+stopping it, so the same command can reattach later; a monitor that has exited
+is started again.
 
 > `:ESPSetTarget` follows `idf.py set-target`: it clears the build directory,
 > regenerates `sdkconfig`, and saves the previous configuration as

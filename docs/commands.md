@@ -32,9 +32,16 @@ Both functions use the configured project root and `build_dir`.
 ## Terminal behavior
 
 Commands run in floating terminals. Short-lived commands close when they
-finish, while interactive commands such as `menuconfig` remain open while the
+finish successfully; a failed command keeps its terminal open so the output
+stays readable. Interactive commands such as `menuconfig` remain open while the
 process is running.
 
-- Press `Ctrl + ]` to stop the process and close its terminal.
+Commands run `idf.py` directly rather than through `'shell'`, so paths with
+spaces behave the same in every shell, including PowerShell.
+
+- Press `Ctrl + ]` to exit `idf.py monitor` and close its terminal.
+- Press `Ctrl + C` to stop any other running command.
 - Press `q` to hide a monitor terminal without stopping it. Running the same
-  monitor command again reattaches to that terminal.
+  monitor command again reattaches to that terminal, or starts a new monitor
+  if the previous one has exited (for example because the board was
+  unplugged).
